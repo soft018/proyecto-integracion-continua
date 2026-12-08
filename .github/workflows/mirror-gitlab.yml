@@ -1,0 +1,45 @@
+name: Mirror main to GitLab
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-gitlab-main
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push main to GitLab
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$GITLAB_TOKEN" ]]; then
+            echo "::error::Set the GITLAB_TOKEN repository secret."
+            exit 1
+          fi
+
+          credentials_file="$RUNNER_TEMP/gitlab-credentials"
+          trap 'rm -f "$credentials_file"' EXIT
+          umask 077
+
+          printf 'protocol=https\nhost=gitlab.com\nusername=oauth2\npassword=%s\n\n' "$GITLAB_TOKEN" \
+            | git -c credential.helper="store --file=$credentials_file" credential approve
+
+          unset GITLAB_TOKEN
+          git -c credential.helper="store --file=$credentials_file" \
+            push https://gitlab.com/bernalgomez080/proyecto-integracion-continua-ci.git \
+            HEAD:refs/heads/main

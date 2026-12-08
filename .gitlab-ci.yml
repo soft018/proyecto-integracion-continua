@@ -1,0 +1,72 @@
+stages:
+  - build
+  - test
+  - deploy
+
+variables:
+  DOCKER_HOST: "tcp://docker:2376"
+  DOCKER_TLS_CERTDIR: /certs
+  DOCKER_TLS_VERIFY: "1"
+  DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
+  APP_IMAGE: "gestion-productos:ci-$CI_COMMIT_SHA"
+  DB_IMAGE: "gestion-productos-db:ci-$CI_COMMIT_SHA"
+
+default:
+  image: docker:27.5.1-cli
+  services:
+    - name: docker:27.5.1-dind
+      alias: docker
+
+build_images:
+  stage: build
+  script:
+    - docker info
+    - docker build --pull --tag "$APP_IMAGE" .
+    - docker build --pull --file db/Dockerfile --tag "$DB_IMAGE" db
+    - docker image inspect "$APP_IMAGE"
+    - docker image inspect "$DB_IMAGE"
+    - docker save --output images.tar "$APP_IMAGE" "$DB_IMAGE"
+  artifacts:
+    paths:
+      - images.tar
+    expire_in: 1 day
+
+test_services:
+  stage: test
+  variables:
+    POSTGRES_PASSWORD: ci-only-not-a-secret
+  needs:
+    - job: build_images
+      artifacts: true
+  script:
+    - docker load --input images.tar
+    - docker compose --file compose.ci.yaml --project-name "ci-${CI_PIPELINE_ID}" up --detach --no-build --wait --wait-timeout 120
+    - docker compose --file compose.ci.yaml --project-name "ci-${CI_PIPELINE_ID}" ps
+    - docker exec --user 0 gestion-ci-app mkdir -p /app/tests
+    - docker cp tests/. gestion-ci-app:/app/tests/
+    - docker exec gestion-ci-app node --test /app/tests/validation.test.js
+    - docker exec --env APP_URL=http://127.0.0.1:3000 gestion-ci-app node --test /app/tests/integration.test.js
+  after_script:
+    - docker compose --file compose.ci.yaml --project-name "ci-${CI_PIPELINE_ID}" logs --no-color
+    - docker compose --file compose.ci.yaml --project-name "ci-${CI_PIPELINE_ID}" down --remove-orphans
+
+publish_image:
+  stage: deploy
+  needs:
+    - job: build_images
+      artifacts: true
+    - job: test_services
+      artifacts: false
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: on_success
+  script:
+    - ': "${DOCKERHUB_USERNAME:?Set the protected DOCKERHUB_USERNAME CI/CD variable}"'
+    - ': "${DOCKERHUB_TOKEN:?Set the protected DOCKERHUB_TOKEN CI/CD variable}"'
+    - ': "${DOCKERHUB_REPOSITORY:?Set DOCKERHUB_REPOSITORY as namespace/image}"'
+    - docker load --input images.tar
+    - printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+    - docker tag "$APP_IMAGE" "$DOCKERHUB_REPOSITORY:$CI_COMMIT_SHORT_SHA"
+    - docker tag "$APP_IMAGE" "$DOCKERHUB_REPOSITORY:$CI_COMMIT_REF_SLUG"
+    - docker push "$DOCKERHUB_REPOSITORY:$CI_COMMIT_SHORT_SHA"
+    - docker push "$DOCKERHUB_REPOSITORY:$CI_COMMIT_REF_SLUG"
